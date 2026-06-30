@@ -51,8 +51,9 @@ export default function PwaOcrDashboard() {
   });
 
   // State Operasional OCR & Review Table
-  const [image, setImage] = useState(null);
-  const [imageBase64, setImageBase64] = useState("");
+  const [image, setImage] = useState(null); // untuk preview
+  const [processedFile, setProcessedFile] = useState(null); // file hasil preprocessing
+  const [previewUrl, setPreviewUrl] = useState(null); // URL preview hasil preprocessing (opsional)
   const [reviewData, setReviewData] = useState([]);
 
   // State Status Loading & Notifikasi
@@ -74,6 +75,80 @@ export default function PwaOcrDashboard() {
     { key: "qty", label: "Kuantitas (Qty)" },
     { key: "harga", label: "Harga Satuan" },
   ];
+
+  // ------------------- PREPROCESSING FUNCTION (CLIENT-SIDE) -------------------
+  const preprocessImage = (file) => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        const img = new Image();
+        img.onload = () => {
+          // Tentukan ukuran maksimal (1200px cukup untuk OCR, bisa disesuaikan)
+          const MAX_SIZE = 1200;
+          let width = img.width;
+          let height = img.height;
+          if (width > height) {
+            if (width > MAX_SIZE) {
+              height = (height * MAX_SIZE) / width;
+              width = MAX_SIZE;
+            }
+          } else {
+            if (height > MAX_SIZE) {
+              width = (width * MAX_SIZE) / height;
+              height = MAX_SIZE;
+            }
+          }
+
+          const canvas = document.createElement("canvas");
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext("2d");
+
+          // Gambar ulang dengan ukuran baru (resize)
+          ctx.drawImage(img, 0, 0, width, height);
+
+          // Ambil data pixel untuk grayscale + threshold
+          const imageData = ctx.getImageData(0, 0, width, height);
+          const data = imageData.data;
+          for (let i = 0; i < data.length; i += 4) {
+            // Konversi ke grayscale dengan luminance
+            const gray = 0.34 * data[i] + 0.5 * data[i + 1] + 0.16 * data[i + 2];
+            // Threshold (binarization) untuk kontras tinggi
+            const threshold = 128;
+            const value = gray > threshold ? 255 : 0;
+            data[i] = value;     // R
+            data[i + 1] = value; // G
+            data[i + 2] = value; // B
+            // Alpha (data[i+3]) dibiarkan
+          }
+          ctx.putImageData(imageData, 0, 0);
+
+          // Ekspor sebagai WebP dengan kualitas 0.7 (kompresi tinggi)
+          canvas.toBlob(
+            (blob) => {
+              if (!blob) {
+                reject(new Error("Gagal membuat blob"));
+                return;
+              }
+              const processedFile = new File(
+                [blob],
+                file.name.replace(/\.[^/.]+$/, ".webp"),
+                { type: "image/webp" }
+              );
+              resolve(processedFile);
+            },
+            "image/webp",
+            0.7
+          );
+        };
+        img.onerror = () => reject(new Error("Gagal memuat gambar"));
+        img.src = e.target.result;
+      };
+      reader.onerror = () => reject(new Error("Gagal membaca file"));
+      reader.readAsDataURL(file);
+    });
+  };
+  // -------------------------------------------------------------------------
 
   useEffect(() => {
     if (typeof window !== "undefined") {
@@ -111,7 +186,7 @@ export default function PwaOcrDashboard() {
     e.preventDefault();
     if (!spreadsheetUrl || !googleEmail || !googlePrivateKey) {
       setErrorMsg(
-        "Mangga lengkepan Kredensial Google di Pengaturan API heula.",
+        "Mangga lengkepan Kredensial Google di Pengaturan API heula."
       );
       return;
     }
@@ -221,31 +296,70 @@ export default function PwaOcrDashboard() {
     setMapping((prev) => ({ ...prev, [key]: value }));
   };
 
-  const handleImageChange = (e) => {
+  // ---------------- HANDLE UPLOAD (dengan preprocessing) ----------------
+  const handleImageChange = async (e) => {
     const file = e.target.files[0];
     if (!file) return;
-    setIsUploading(true);
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      setImageBase64(reader.result);
-      setImage(URL.createObjectURL(file));
-      setIsUploading(false);
-    };
-    reader.readAsDataURL(file);
-  };
 
+    setIsUploading(true);
+    setErrorMsg("");
+    setSuccessMsg("");
+    // Reset data sebelumnya
+    setProcessedFile(null);
+    setPreviewUrl(null);
+    setImage(null);
+    setReviewData([]);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+
+    try {
+      // Proses gambar di client
+      const processed = await preprocessImage(file);
+      setProcessedFile(processed);
+
+      // Buat URL preview dari hasil preprocessing (tampilan grayscale)
+      const preview = URL.createObjectURL(processed);
+      setPreviewUrl(preview);
+      setImage(preview); // untuk ditampilkan di area upload
+
+      // Tampilkan ukuran file setelah kompresi (opsional)
+      const sizeKB = (processed.size / 1024).toFixed(1);
+      setSuccessMsg(`✅ Gambar siap (${sizeKB} KB) - siap diproses OCR`);
+    } catch (err) {
+      setErrorMsg("Gagal memproses gambar: " + err.message);
+      setImage(null);
+      setProcessedFile(null);
+      setPreviewUrl(null);
+    } finally {
+      setIsUploading(false);
+    }
+  };
+  // --------------------------------------------------------------------
+
+  // ---------------- HANDLE OCR (kirim Base64 dari processedFile) ----------------
   const handleProcessOcr = async () => {
     if (!geminiApiKey) {
       setErrorMsg("Mangga lebetkeun Gemini API Key di Pengaturan API.");
       return;
     }
-    if (!imageBase64) return;
+    if (!processedFile) {
+      setErrorMsg("Unggah gambar heula.");
+      return;
+    }
 
     setLoadingStep("ocr");
     setErrorMsg("");
     setSuccessMsg("");
 
     try {
+      // Baca file hasil preprocessing menjadi Base64
+      const reader = new FileReader();
+      const base64Promise = new Promise((resolve, reject) => {
+        reader.onloadend = () => resolve(reader.result);
+        reader.onerror = reject;
+      });
+      reader.readAsDataURL(processedFile);
+      const imageBase64 = await base64Promise;
+
       const res = await fetch("/api/ocr", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -258,6 +372,8 @@ export default function PwaOcrDashboard() {
       setReviewData(parsedData);
       if (parsedData.length > 0) {
         setSuccessMsg(`✅ ${parsedData.length} item hasil ekstrak!`);
+      } else {
+        setSuccessMsg("✅ OCR selesai, tapi teu aya data anu kapendak.");
       }
     } catch (err) {
       setErrorMsg(err.message);
@@ -265,6 +381,7 @@ export default function PwaOcrDashboard() {
       setLoadingStep("");
     }
   };
+  // --------------------------------------------------------------------
 
   const handleCellChange = (rowIndex, key, val) => {
     const updated = [...reviewData];
@@ -309,7 +426,8 @@ export default function PwaOcrDashboard() {
       setSuccessMsg(`✅ Data sukses dikirim ka Spreadsheet!`);
       setReviewData([]);
       setImage(null);
-      setImageBase64("");
+      setProcessedFile(null);
+      setPreviewUrl(null);
       if (fileInputRef.current) fileInputRef.current.value = "";
     } catch (err) {
       setErrorMsg(err.message);
@@ -324,13 +442,18 @@ export default function PwaOcrDashboard() {
 
   const clearImage = () => {
     setImage(null);
-    setImageBase64("");
+    setProcessedFile(null);
+    setPreviewUrl(null);
+    setReviewData([]);
     if (fileInputRef.current) fileInputRef.current.value = "";
+    setErrorMsg("");
+    setSuccessMsg("");
   };
 
   const hasCredentials = !!(geminiApiKey && googleEmail && googlePrivateKey);
   const isSheetConnected = headers.length > 0;
 
+  // ---------- RENDER ----------
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-50 via-white to-indigo-50/30 font-sans antialiased overflow-x-hidden flex flex-col">
       {/* Animated background blobs */}
@@ -344,16 +467,15 @@ export default function PwaOcrDashboard() {
         {/* ===== HEADER ===== */}
         <header
           className={`
-                        relative overflow-hidden rounded-2xl bg-white/80 backdrop-blur-xl
-                        border border-white/50 shadow-lg shadow-indigo-100/50
-                        p-5 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4
-                        transition-all duration-700 ease-out
-                        ${animateIn ? "opacity-100 translate-y-0" : "opacity-0 -translate-y-6"}
-                    `}
+            relative overflow-hidden rounded-2xl bg-white/80 backdrop-blur-xl
+            border border-white/50 shadow-lg shadow-indigo-100/50
+            p-5 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4
+            transition-all duration-700 ease-out
+            ${animateIn ? "opacity-100 translate-y-0" : "opacity-0 -translate-y-6"}
+          `}
         >
           <div className="absolute top-0 right-0 w-64 h-64 bg-gradient-to-br from-indigo-400/10 to-purple-400/10 rounded-full blur-2xl -mr-20 -mt-20 pointer-events-none" />
           <div className="relative z-10 flex items-center gap-4">
-            {/* Logo RE */}
             <div className="flex items-center justify-center w-12 h-12 rounded-full bg-gradient-to-br from-indigo-600 to-purple-600 shadow-md shadow-indigo-200 text-white font-bold text-lg tracking-tight select-none">
               RE
             </div>
@@ -377,15 +499,15 @@ export default function PwaOcrDashboard() {
             <button
               onClick={() => setIsSettingsOpen(true)}
               className={`
-                                px-4 py-2.5 rounded-xl font-medium text-sm
-                                flex items-center gap-2 transition-all duration-200
-                                ${
-                                  hasCredentials
-                                    ? "bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
-                                    : "bg-amber-50 text-amber-700 hover:bg-amber-100"
-                                }
-                                hover:scale-105 active:scale-95
-                            `}
+                px-4 py-2.5 rounded-xl font-medium text-sm
+                flex items-center gap-2 transition-all duration-200
+                ${
+                  hasCredentials
+                    ? "bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
+                    : "bg-amber-50 text-amber-700 hover:bg-amber-100"
+                }
+                hover:scale-105 active:scale-95
+              `}
             >
               <Settings className="w-4 h-4" />
               <span className="hidden sm:inline">
@@ -400,15 +522,15 @@ export default function PwaOcrDashboard() {
         {(errorMsg || successMsg) && (
           <div
             className={`
-                            rounded-xl p-4 flex items-start gap-3 backdrop-blur-md
-                            transition-all duration-500 ease-out
-                            ${animateIn ? "opacity-100 translate-y-0" : "opacity-0 -translate-y-4"}
-                            ${
-                              errorMsg
-                                ? "bg-rose-50/90 border border-rose-200/60 text-rose-800"
-                                : "bg-emerald-50/90 border border-emerald-200/60 text-emerald-800"
-                            }
-                        `}
+              rounded-xl p-4 flex items-start gap-3 backdrop-blur-md
+              transition-all duration-500 ease-out
+              ${animateIn ? "opacity-100 translate-y-0" : "opacity-0 -translate-y-4"}
+              ${
+                errorMsg
+                  ? "bg-rose-50/90 border border-rose-200/60 text-rose-800"
+                  : "bg-emerald-50/90 border border-emerald-200/60 text-emerald-800"
+              }
+            `}
           >
             <div className="shrink-0 mt-0.5">
               {errorMsg ? (
@@ -417,9 +539,7 @@ export default function PwaOcrDashboard() {
                 <CheckCircle2 className="w-5 h-5 text-emerald-600" />
               )}
             </div>
-            <p className="text-sm font-medium flex-1">
-              {errorMsg || successMsg}
-            </p>
+            <p className="text-sm font-medium flex-1">{errorMsg || successMsg}</p>
             <button
               onClick={() => {
                 setErrorMsg("");
@@ -436,11 +556,11 @@ export default function PwaOcrDashboard() {
         {isHelpOpen && (
           <div
             className={`
-                            rounded-2xl bg-white/90 backdrop-blur-xl border border-white/50
-                            shadow-lg shadow-indigo-100/30 p-5 space-y-4
-                            transition-all duration-500 ease-out
-                            ${animateIn ? "opacity-100 scale-100" : "opacity-0 scale-95"}
-                        `}
+              rounded-2xl bg-white/90 backdrop-blur-xl border border-white/50
+              shadow-lg shadow-indigo-100/30 p-5 space-y-4
+              transition-all duration-500 ease-out
+              ${animateIn ? "opacity-100 scale-100" : "opacity-0 scale-95"}
+            `}
           >
             <div className="flex items-center justify-between">
               <h2 className="text-base font-bold text-slate-800 flex items-center gap-2">
@@ -465,13 +585,13 @@ export default function PwaOcrDashboard() {
                   key={tab.id}
                   onClick={() => setActiveTabHelp(tab.id)}
                   className={`
-                                        px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all duration-200
-                                        ${
-                                          activeTabHelp === tab.id
-                                            ? "bg-indigo-600 text-white shadow-sm shadow-indigo-200"
-                                            : "bg-slate-100 text-slate-500 hover:bg-slate-200"
-                                        }
-                                    `}
+                    px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all duration-200
+                    ${
+                      activeTabHelp === tab.id
+                        ? "bg-indigo-600 text-white shadow-sm shadow-indigo-200"
+                        : "bg-slate-100 text-slate-500 hover:bg-slate-200"
+                    }
+                  `}
                 >
                   {tab.label}
                 </button>
@@ -535,16 +655,12 @@ export default function PwaOcrDashboard() {
                       "Google Sheets API"
                     </strong>
                     , tuluy{" "}
-                    <strong className="text-indigo-600">
-                      Aktipkeun (Enable)
-                    </strong>
+                    <strong className="text-indigo-600">Aktipkeun (Enable)</strong>
                     .
                   </li>
                   <li>
                     Buka <strong className="text-slate-800">IAM & Admin</strong>{" "}
-                    →{" "}
-                    <strong className="text-slate-800">Service Accounts</strong>
-                    .
+                    → <strong className="text-slate-800">Service Accounts</strong>.
                   </li>
                   <li>
                     Pencét{" "}
@@ -604,11 +720,11 @@ export default function PwaOcrDashboard() {
         {/* ===== STEP 1: CONNECT SPREADSHEET ===== */}
         <section
           className={`
-                        rounded-2xl bg-white/80 backdrop-blur-xl border border-white/50
-                        shadow-lg shadow-indigo-100/30 p-5 space-y-4
-                        transition-all duration-700 delay-100 ease-out
-                        ${animateIn ? "opacity-100 translate-y-0" : "opacity-0 translate-y-6"}
-                    `}
+            rounded-2xl bg-white/80 backdrop-blur-xl border border-white/50
+            shadow-lg shadow-indigo-100/30 p-5 space-y-4
+            transition-all duration-700 delay-100 ease-out
+            ${animateIn ? "opacity-100 translate-y-0" : "opacity-0 translate-y-6"}
+          `}
         >
           <div className="flex items-center gap-3">
             <div className="p-2 rounded-xl bg-indigo-100 text-indigo-600">
@@ -646,15 +762,15 @@ export default function PwaOcrDashboard() {
                 type="submit"
                 disabled={loadingStep !== ""}
                 className={`
-                                    px-5 py-3 rounded-xl font-medium text-sm
-                                    flex items-center justify-center gap-2
-                                    transition-all duration-200
-                                    ${
-                                      loadingStep === "init"
-                                        ? "bg-slate-200 text-slate-400 cursor-not-allowed"
-                                        : "bg-slate-900 text-white hover:bg-slate-800 hover:scale-[1.02] active:scale-[0.98] shadow-lg shadow-slate-200"
-                                    }
-                                `}
+                  px-5 py-3 rounded-xl font-medium text-sm
+                  flex items-center justify-center gap-2
+                  transition-all duration-200
+                  ${
+                    loadingStep === "init"
+                      ? "bg-slate-200 text-slate-400 cursor-not-allowed"
+                      : "bg-slate-900 text-white hover:bg-slate-800 hover:scale-[1.02] active:scale-[0.98] shadow-lg shadow-slate-200"
+                  }
+                `}
               >
                 {loadingStep === "init" ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -692,12 +808,12 @@ export default function PwaOcrDashboard() {
         {isSheetConnected && (
           <section
             className={`
-                            rounded-2xl bg-gradient-to-br from-indigo-50/80 to-purple-50/80
-                            backdrop-blur-xl border border-indigo-100/60
-                            shadow-lg shadow-indigo-100/20 p-5 space-y-4
-                            transition-all duration-700 delay-200 ease-out
-                            ${animateIn ? "opacity-100 translate-y-0" : "opacity-0 translate-y-6"}
-                        `}
+              rounded-2xl bg-gradient-to-br from-indigo-50/80 to-purple-50/80
+              backdrop-blur-xl border border-indigo-100/60
+              shadow-lg shadow-indigo-100/20 p-5 space-y-4
+              transition-all duration-700 delay-200 ease-out
+              ${animateIn ? "opacity-100 translate-y-0" : "opacity-0 translate-y-6"}
+            `}
           >
             <div className="flex items-center gap-3">
               <div className="p-2 rounded-xl bg-indigo-200/50 text-indigo-700">
@@ -748,10 +864,10 @@ export default function PwaOcrDashboard() {
         {isSheetConnected && (
           <div
             className={`
-                            grid grid-cols-1 lg:grid-cols-3 gap-5
-                            transition-all duration-700 delay-300 ease-out
-                            ${animateIn ? "opacity-100 translate-y-0" : "opacity-0 translate-y-6"}
-                        `}
+              grid grid-cols-1 lg:grid-cols-3 gap-5
+              transition-all duration-700 delay-300 ease-out
+              ${animateIn ? "opacity-100 translate-y-0" : "opacity-0 translate-y-6"}
+            `}
           >
             {/* UPLOAD CARD */}
             <div className="lg:col-span-1 rounded-2xl bg-white/80 backdrop-blur-xl border border-white/50 shadow-lg shadow-indigo-100/30 p-5 space-y-4 flex flex-col">
@@ -772,16 +888,16 @@ export default function PwaOcrDashboard() {
               <div
                 onClick={triggerFileInput}
                 className={`
-                                    relative rounded-xl border-2 border-dashed overflow-hidden
-                                    transition-all duration-300 cursor-pointer
-                                    ${
-                                      image
-                                        ? "border-indigo-300 bg-indigo-50/30"
-                                        : "border-slate-200/80 hover:border-indigo-300 hover:bg-indigo-50/20 bg-slate-50/50"
-                                    }
-                                    ${isUploading ? "opacity-60" : ""}
-                                    min-h-[180px] flex items-center justify-center
-                                `}
+                  relative rounded-xl border-2 border-dashed overflow-hidden
+                  transition-all duration-300 cursor-pointer
+                  ${
+                    image
+                      ? "border-indigo-300 bg-indigo-50/30"
+                      : "border-slate-200/80 hover:border-indigo-300 hover:bg-indigo-50/20 bg-slate-50/50"
+                  }
+                  ${isUploading ? "opacity-60" : ""}
+                  min-h-[180px] flex items-center justify-center
+                `}
               >
                 <input
                   ref={fileInputRef}
@@ -818,25 +934,28 @@ export default function PwaOcrDashboard() {
                     <span className="text-xs text-slate-400 mt-1">
                       JPG, PNG, atawa poto
                     </span>
+                    {processedFile && (
+                      <span className="text-xs text-emerald-600 mt-1 font-medium">
+                        ✅ { (processedFile.size / 1024).toFixed(1) } KB
+                      </span>
+                    )}
                   </div>
                 )}
               </div>
 
               <button
                 onClick={handleProcessOcr}
-                disabled={loadingStep !== "" || !imageBase64 || isUploading}
+                disabled={loadingStep !== "" || !processedFile || isUploading}
                 className={`
-                                    w-full py-3 rounded-xl font-medium text-sm
-                                    flex items-center justify-center gap-2
-                                    transition-all duration-200
-                                    ${
-                                      !imageBase64 ||
-                                      loadingStep !== "" ||
-                                      isUploading
-                                        ? "bg-slate-100 text-slate-400 cursor-not-allowed"
-                                        : "bg-gradient-to-r from-indigo-600 to-purple-600 text-white hover:shadow-lg hover:shadow-indigo-200 hover:scale-[1.02] active:scale-[0.98]"
-                                    }
-                                `}
+                  w-full py-3 rounded-xl font-medium text-sm
+                  flex items-center justify-center gap-2
+                  transition-all duration-200
+                  ${
+                    !processedFile || loadingStep !== "" || isUploading
+                      ? "bg-slate-100 text-slate-400 cursor-not-allowed"
+                      : "bg-gradient-to-r from-indigo-600 to-purple-600 text-white hover:shadow-lg hover:shadow-indigo-200 hover:scale-[1.02] active:scale-[0.98]"
+                  }
+                `}
               >
                 {loadingStep === "ocr" ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -919,7 +1038,7 @@ export default function PwaOcrDashboard() {
                                   handleCellChange(
                                     rowIndex,
                                     item.key,
-                                    e.target.value,
+                                    e.target.value
                                   )
                                 }
                                 placeholder="..."
@@ -946,15 +1065,15 @@ export default function PwaOcrDashboard() {
                   onClick={handleSubmitData}
                   disabled={loadingStep !== ""}
                   className={`
-                                        w-full py-3 rounded-xl font-medium text-sm
-                                        flex items-center justify-center gap-2
-                                        transition-all duration-200
-                                        ${
-                                          loadingStep === "submit"
-                                            ? "bg-slate-200 text-slate-400 cursor-not-allowed"
-                                            : "bg-gradient-to-r from-emerald-500 to-teal-500 text-white hover:shadow-lg hover:shadow-emerald-200 hover:scale-[1.02] active:scale-[0.98]"
-                                        }
-                                    `}
+                    w-full py-3 rounded-xl font-medium text-sm
+                    flex items-center justify-center gap-2
+                    transition-all duration-200
+                    ${
+                      loadingStep === "submit"
+                        ? "bg-slate-200 text-slate-400 cursor-not-allowed"
+                        : "bg-gradient-to-r from-emerald-500 to-teal-500 text-white hover:shadow-lg hover:shadow-emerald-200 hover:scale-[1.02] active:scale-[0.98]"
+                    }
+                  `}
                 >
                   {loadingStep === "submit" ? (
                     <Loader2 className="w-4 h-4 animate-spin" />
@@ -985,10 +1104,10 @@ export default function PwaOcrDashboard() {
           />
           <div
             className={`
-                            fixed inset-x-0 bottom-0 z-50
-                            transform transition-transform duration-500 ease-out
-                            ${isSettingsOpen ? "translate-y-0" : "translate-y-full"}
-                        `}
+              fixed inset-x-0 bottom-0 z-50
+              transform transition-transform duration-500 ease-out
+              ${isSettingsOpen ? "translate-y-0" : "translate-y-full"}
+            `}
           >
             <div className="bg-white/95 backdrop-blur-xl rounded-t-3xl shadow-2xl border border-white/50 max-h-[90vh] overflow-y-auto custom-scroll">
               <div className="sticky top-0 bg-white/95 backdrop-blur-xl z-10 rounded-t-3xl px-5 pt-4 pb-3 border-b border-slate-200/60">
